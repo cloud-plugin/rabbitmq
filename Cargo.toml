@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["provider"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+anyhow = "1"
+async-stream = "0.3"
+async-trait = "0.1"
+base64 = "0.22"
+getrandom = "0.4"
+axum = { version = "0.8.9", features = ["ws"] }
+cedar-policy = { version = "=4.15.0", default-features = false }
+deadpool-postgres = "0.14.2"
+futures-util = "0.3"
+jsonwebtoken = { version = "10.4", default-features = false, features = ["rust_crypto"] }
+jsonschema = { version = "=0.59.0", default-features = false }
+pbjson = "0.9"
+prost = "0.14.6"
+prost-reflect = { version = "=0.16.5", features = ["serde"] }
+prost-types = "0.14.6"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "rustls"] }
+redis = { version = "1.8", default-features = false, features = ["connection-manager", "tokio-rustls-comp"] }
+rmcp = { version = "=3.9.0", default-features = false, features = ["server", "client", "transport-io", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+yaml_serde = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net"] }
+tokio-postgres = "0.7.18"
+tokio-stream = { version = "0.1", features = ["net"] }
+url = "2"
+tonic = { version = "0.14.9", features = ["tls-ring", "tls-native-roots"] }
+tonic-prost = "0.14.9"
+tonic-prost-build = "0.14.9"
+tower = "0.5"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+wire = { git = "ssh://git@github.com/cloud-plugin/provider-sdk.git", rev = "260e66162b2dd8f61013c51b11c34d26d383b810" }
+provider = { git = "ssh://git@github.com/cloud-plugin/provider-sdk.git", rev = "260e66162b2dd8f61013c51b11c34d26d383b810", default-features = false }

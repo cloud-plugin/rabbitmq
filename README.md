@@ -1,0 +1,58 @@
+# RabbitMQ plugin event queue
+
+`rabbitmq` is a built-in queue provider selected from the deployment YAML.
+It publishes committed Core events from PostgreSQL to a durable RabbitMQ
+quorum queue. The first event is `spitzli.plugin.events.v1.AppProvisioned`,
+emitted when the app is provisioned successfully for the first time. The existing job queues keep
+their own workers and persistence.
+
+Set the queue connection in the relay YAML. Enable Core event capture
+installation-wide with the managed `plugin_events` setting.
+
+```yaml
+plugin_events: true
+event_queue:
+  backend: rabbitmq
+  queue: spitzli-plugin-events
+  uri_file: /run/secrets/rabbitmq-amqp-uri
+```
+
+Import the YAML through `config-import` with `CLOUD_CONFIG_DSN`, or set
+`plugin_events` through the operator configuration API. Start the relay and
+qualify consumers before enabling capture. All provisioning workers consult
+the same committed setting.
+
+Use a dedicated RabbitMQ vhost and account. The file contains a single
+`amqps://` URI with a username, password and vhost. Use mode `0600` and
+relay-user ownership. Loopback AMQP is supported for local development.
+The broker account needs permission to declare the configured queue and
+publish to it. Consumers use separately scoped read credentials.
+
+After migrating the database, provision a dedicated NOLOGIN role and grant
+its membership to the relay login. Set the relay login DSN through
+`CLOUD_EVENT_RELAY_DSN`.
+
+```sql
+CREATE ROLE spitzli_event_relay NOLOGIN;
+GRANT USAGE ON SCHEMA public TO spitzli_event_relay;
+GRANT SELECT ON cloud_schema TO spitzli_event_relay;
+GRANT SELECT, DELETE ON plugin_event_outbox TO spitzli_event_relay;
+GRANT UPDATE (attempt, available_at) ON plugin_event_outbox TO spitzli_event_relay;
+```
+
+```sh
+server --config /etc/spitzli/cloud.yaml plugin-event-relay
+```
+
+The relay leases rows with `SKIP LOCKED`, confirms publication, and removes
+the fenced row only after a routable publisher confirmation. It retries
+failed or ambiguous publications with capped backoff. Set the managed `plugin_events` setting to false before retiring the broker.
+Drain or retain the pending rows until delivery is confirmed. Broker
+confirmation does not certify that a subscriber applied its own effect.
+Consumers deduplicate the stable message ID. The AMQP body is a protobuf
+`spitzli.provider.queue.v1.QueueMessage` with a
+`spitzli.plugin.events.v1.Event` payload.
+
+`just test-rabbitmq` tests the real adapter with disposable PostgreSQL,
+Core, and RabbitMQ. It provisions an app while the broker is unavailable,
+then starts RabbitMQ and decodes the event from the quorum queue.

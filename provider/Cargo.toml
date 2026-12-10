@@ -1,0 +1,20 @@
+[package]
+name = "rabbitmq-queue-provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+lapin = { version = "=4.13.0", default-features = false, features = ["tokio", "rustls--ring", "rustls-native-certs"] }
+prost.workspace = true
+provider.workspace = true
+rustix = { version = "1", features = ["process"] }
+serde.workspace = true
+tokio.workspace = true
+url.workspace = true
+wire.workspace = true
