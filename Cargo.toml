@@ -47,5 +47,5 @@ tonic-prost-build = "0.14.9"
 tower = "0.5"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-wire = { git = "ssh://git@github.com/cloud-plugin/provider-sdk.git", rev = "260e66162b2dd8f61013c51b11c34d26d383b810" }
-provider = { git = "ssh://git@github.com/cloud-plugin/provider-sdk.git", rev = "260e66162b2dd8f61013c51b11c34d26d383b810", default-features = false }
+wire = { git = "https://github.com/cloud-plugin/provider-sdk.git", rev = "260e66162b2dd8f61013c51b11c34d26d383b810" }
+provider = { git = "https://github.com/cloud-plugin/provider-sdk.git", rev = "260e66162b2dd8f61013c51b11c34d26d383b810", default-features = false }
