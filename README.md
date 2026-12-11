@@ -2,7 +2,7 @@
 
 ![Plugin icon](assets/icon.svg)
 
-> Greenfield Core selects this optional event publisher in the relay configuration. It uses a dedicated broker binding. A catalog release is pending.
+> RabbitMQ is an optional event publisher for the Greenfield distribution. The release packages the provider source for Core composition.
 
 `rabbitmq` is a built-in queue provider selected from the deployment YAML.
 It publishes committed Core events from PostgreSQL to a durable RabbitMQ
