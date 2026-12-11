@@ -1,5 +1,9 @@
 # RabbitMQ plugin event queue
 
+![Plugin icon](assets/icon.svg)
+
+> Greenfield Core selects this optional event publisher in the relay configuration. It uses a dedicated broker binding. A catalog release is pending.
+
 `rabbitmq` is a built-in queue provider selected from the deployment YAML.
 It publishes committed Core events from PostgreSQL to a durable RabbitMQ
 quorum queue. The first event is `spitzli.plugin.events.v1.AppProvisioned`,
