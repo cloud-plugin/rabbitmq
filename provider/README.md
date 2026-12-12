@@ -35,6 +35,28 @@ returned by RabbitMQ is retried as unconfirmed by Core. If you change routing
 patterns, remove obsolete bindings through RabbitMQ and verify the resulting
 topology. Omitting `topic_exchange` keeps direct quorum-queue delivery.
 
+For replay, configure a new queue name and select bounded RabbitMQ stream
+retention:
+
+```yaml
+  stream:
+    max_age_seconds: 3600
+    max_length_bytes: 1073741824
+```
+
+The relay declares a durable stream with 16 MiB segments and confirms
+publication before removing the outbox entry. Retention is applied at
+segment boundaries by RabbitMQ. Keep a distinct stream name from existing
+quorum queues. Topic bindings can be enabled for either storage mode.
+
+The Rust `StreamReader` uses a separate URI file for a read-only broker user.
+Use `StreamOffset::First` for the oldest retained record, `Next` for the live
+tail, or `At(offset)` to resume. Acknowledge after the downstream effect
+commits. Acknowledgments return broker credit and leave the record in the
+stream. Persist the next expected offset and deduplicate by the event ID at
+the consumer. Resume opens a fresh subscription and reports a stale or
+out-of-range checkpoint if RabbitMQ clamps the requested starting offset.
+
 Import the YAML through `config-import` with `CLOUD_CONFIG_DSN`, or set
 `plugin_events` through the operator configuration API. Start the relay and
 qualify consumers before enabling capture. All provisioning workers consult

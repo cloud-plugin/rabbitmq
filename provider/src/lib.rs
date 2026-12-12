@@ -22,6 +22,9 @@ use tokio::time::timeout;
 use url::{Host, Url};
 use wire::queue::QueueMessage;
 
+mod stream;
+pub use stream::{StreamDelivery, StreamOffset, StreamReader, StreamSettings};
+
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Deserialize)]
@@ -31,6 +34,8 @@ pub struct Settings {
     pub queue: String,
     #[serde(default)]
     pub topic_exchange: Option<TopicExchange>,
+    #[serde(default)]
+    pub stream: Option<StreamSettings>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +74,7 @@ pub struct RabbitMq {
     uri: String,
     queue: String,
     topic_exchange: Option<TopicExchange>,
+    stream: Option<StreamSettings>,
     channel: Option<(Connection, Channel)>,
 }
 
@@ -85,40 +91,15 @@ impl RabbitMq {
                 "invalid RabbitMQ topic binding key"
             );
         }
-        let file = File::open(&config.uri_file).context("open RabbitMQ URI file")?;
-        let metadata = file.metadata()?;
-        ensure!(
-            metadata.is_file()
-                && metadata.uid() == rustix::process::geteuid().as_raw()
-                && metadata.mode() & 0o077 == 0,
-            "RabbitMQ URI file must be private and owned by the service user"
-        );
-        let mut uri = String::new();
-        file.take(4097).read_to_string(&mut uri)?;
-        ensure!(uri.len() <= 4096, "RabbitMQ URI too large");
-        uri.truncate(uri.trim_end_matches(['\n', '\r']).len());
-        let url = Url::parse(&uri).map_err(|_| anyhow::anyhow!("invalid RabbitMQ URI"))?;
-        let local = match url.host() {
-            Some(Host::Ipv4(address)) => address.is_loopback(),
-            Some(Host::Ipv6(address)) => address.is_loopback(),
-            Some(Host::Domain(host)) => host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback()),
-            _ => false,
-        };
-        ensure!(
-            (url.scheme() == "amqps" || (url.scheme() == "amqp" && local))
-                && url.host().is_some()
-                && !url.username().is_empty()
-                && url.password().is_some_and(|password| !password.is_empty())
-                && url.fragment().is_none()
-                && url.query().is_none(),
-            "RabbitMQ URI requires credentials and AMQPS or loopback AMQP"
-        );
+        if let Some(stream) = &config.stream {
+            stream.validate()?;
+        }
+        let uri = read_uri(&config.uri_file)?;
         Ok(Self {
             uri,
             queue: config.queue,
             topic_exchange: config.topic_exchange,
+            stream: config.stream,
             channel: None,
         })
     }
@@ -129,10 +110,15 @@ impl RabbitMq {
             .map_err(|_| anyhow::anyhow!("RabbitMQ connection failed"))?;
         let channel = connection.create_channel().await?;
         let mut arguments = FieldTable::default();
-        arguments.insert(
-            "x-queue-type".into(),
-            AMQPValue::LongString("quorum".into()),
-        );
+        match &self.stream {
+            Some(stream) => stream.add_queue_arguments(&mut arguments)?,
+            None => {
+                arguments.insert(
+                    "x-queue-type".into(),
+                    AMQPValue::LongString("quorum".into()),
+                );
+            }
+        }
         channel
             .queue_declare(
                 self.queue.as_str().into(),
@@ -218,6 +204,40 @@ impl RabbitMq {
     }
 }
 
+fn read_uri(path: &Path) -> anyhow::Result<String> {
+    let file = File::open(path).context("open RabbitMQ URI file")?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o077 == 0,
+        "RabbitMQ URI file must be private and owned by the service user"
+    );
+    let mut uri = String::new();
+    file.take(4097).read_to_string(&mut uri)?;
+    ensure!(uri.len() <= 4096, "RabbitMQ URI too large");
+    uri.truncate(uri.trim_end_matches(['\n', '\r']).len());
+    let url = Url::parse(&uri).map_err(|_| anyhow::anyhow!("invalid RabbitMQ URI"))?;
+    let local = match url.host() {
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        Some(Host::Domain(host)) => host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback()),
+        _ => false,
+    };
+    ensure!(
+        (url.scheme() == "amqps" || (url.scheme() == "amqp" && local))
+            && url.host().is_some()
+            && !url.username().is_empty()
+            && url.password().is_some_and(|password| !password.is_empty())
+            && url.fragment().is_none()
+            && url.query().is_none(),
+        "RabbitMQ URI requires credentials and AMQPS or loopback AMQP"
+    );
+    Ok(uri)
+}
+
 impl Queue for RabbitMq {
     fn publish<'a>(&'a mut self, message: &'a QueueMessage) -> Publish<'a> {
         Box::pin(async move {
@@ -290,6 +310,7 @@ mod tests {
                 name: format!("spitzli-exchange-test-{nonce}"),
                 binding_key: "spitzli.plugin.events.v1.*".into(),
             }),
+            stream: None,
         })?;
         let mut message = QueueMessage {
             message_id: "routed".into(),
@@ -326,6 +347,7 @@ mod tests {
             uri_file,
             queue: direct_queue.clone(),
             topic_exchange: None,
+            stream: None,
         })?;
         direct.publish(&message).await?;
         let delivered = channel
@@ -333,6 +355,71 @@ mod tests {
             .await?
             .context("default quorum queue did not receive message")?;
         assert_eq!(delivered.routing_key.as_str(), direct_queue);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable RabbitMQ broker and SPITZLI_RABBITMQ_TEST_URI_FILE"]
+    async fn stream_replays_retained_events_at_the_saved_offset() -> anyhow::Result<()> {
+        let uri_file = PathBuf::from(std::env::var("SPITZLI_RABBITMQ_TEST_URI_FILE")?);
+        let reader_uri = PathBuf::from(std::env::var("SPITZLI_RABBITMQ_TEST_READER_URI_FILE")?);
+        let nonce = std::process::id();
+        let queue = format!("spitzli-stream-test-{nonce}");
+        let mut writer = RabbitMq::open(Settings {
+            uri_file: uri_file.clone(),
+            queue: queue.clone(),
+            topic_exchange: Some(TopicExchange {
+                name: format!("spitzli-stream-exchange-{nonce}"),
+                binding_key: "spitzli.events.*".into(),
+            }),
+            stream: Some(StreamSettings {
+                max_age_seconds: 3600,
+                max_length_bytes: 64 * 1024 * 1024,
+            }),
+        })?;
+        let mut message = QueueMessage {
+            message_id: "first".into(),
+            topic: "spitzli.events.AppProvisioned".into(),
+            payload: b"one".to_vec(),
+        };
+        writer.publish(&message).await?;
+        message.message_id = "second".into();
+        message.payload = b"two".to_vec();
+        writer.publish(&message).await?;
+
+        let mut reader = StreamReader::open(&reader_uri, &queue, StreamOffset::First).await?;
+        let first = timeout(CALL_TIMEOUT, reader.next())
+            .await??
+            .context("first retained record missing")?;
+        assert_eq!(first.message.message_id, "first");
+        let checkpoint = first.offset + 1;
+        first.ack().await?;
+        drop(reader);
+
+        let mut reopened =
+            StreamReader::open(&reader_uri, &queue, StreamOffset::At(checkpoint)).await?;
+        let second = timeout(CALL_TIMEOUT, reopened.next())
+            .await??
+            .context("checkpointed record missing")?;
+        assert_eq!(second.offset, checkpoint);
+        assert_eq!(second.message, message);
+        second.ack().await?;
+
+        let mut replay = StreamReader::open(&reader_uri, &queue, StreamOffset::First).await?;
+        let original = timeout(CALL_TIMEOUT, replay.next())
+            .await??
+            .context("acked stream record was not retained")?;
+        assert_eq!(original.message.message_id, "first");
+        original.ack().await?;
+
+        let mut tail = StreamReader::open(&reader_uri, &queue, StreamOffset::Next).await?;
+        message.message_id = "third".into();
+        writer.publish(&message).await?;
+        let newest = timeout(CALL_TIMEOUT, tail.next())
+            .await??
+            .context("new record missing from stream tail")?;
+        assert_eq!(newest.message.message_id, "third");
+        newest.ack().await?;
         Ok(())
     }
 }

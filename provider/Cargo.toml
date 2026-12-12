@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+futures-util.workspace = true
 lapin = { version = "=4.13.0", default-features = false, features = ["tokio", "rustls--ring", "rustls-native-certs"] }
 prost.workspace = true
 provider.workspace = true
