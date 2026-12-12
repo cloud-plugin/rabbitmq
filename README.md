@@ -21,6 +21,24 @@ event_queue:
   uri_file: /run/secrets/rabbitmq-amqp-uri
 ```
 
+To route by the event topic, add a named durable topic exchange and a queue
+binding under `event_queue`:
+
+```yaml
+  topic_exchange:
+    name: spitzli-events
+    binding_key: 'spitzli.plugin.events.v1.#'
+```
+
+The relay publishes with the event envelope's topic as its routing key. Its
+own quorum queue is bound with the configured pattern. The RabbitMQ account
+needs configure permissions for the exchange and queue, write access to the
+exchange, and the permissions required to bind the queue. Use a dedicated
+vhost and grant consumers only their queue permissions. A mandatory publish
+returned by RabbitMQ is retried as unconfirmed by Core. If you change routing
+patterns, remove obsolete bindings through RabbitMQ and verify the resulting
+topology. Omitting `topic_exchange` keeps direct quorum-queue delivery.
+
 Import the YAML through `config-import` with `CLOUD_CONFIG_DSN`, or set
 `plugin_events` through the operator configuration API. Start the relay and
 qualify consumers before enabling capture. All provisioning workers consult

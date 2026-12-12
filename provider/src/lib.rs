@@ -8,8 +8,11 @@ use std::{
 
 use anyhow::{Context as _, ensure};
 use lapin::{
-    BasicProperties, Channel, Confirmation, Connection, ConnectionProperties,
-    options::{BasicPublishOptions, ConfirmSelectOptions, QueueDeclareOptions},
+    BasicProperties, Channel, Confirmation, Connection, ConnectionProperties, ExchangeKind,
+    options::{
+        BasicPublishOptions, ConfirmSelectOptions, ExchangeDeclareOptions, QueueBindOptions,
+        QueueDeclareOptions,
+    },
     types::{AMQPValue, FieldTable},
 };
 use prost::Message as _;
@@ -26,6 +29,34 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 pub struct Settings {
     pub uri_file: PathBuf,
     pub queue: String,
+    #[serde(default)]
+    pub topic_exchange: Option<TopicExchange>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopicExchange {
+    pub name: String,
+    pub binding_key: String,
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.')
+        })
+}
+
+fn valid_topic(key: &str, pattern: bool) -> bool {
+    (1..=128).contains(&key.len())
+        && key.split('.').all(|word| {
+            (pattern && matches!(word, "*" | "#"))
+                || (!word.is_empty()
+                    && word
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+        })
 }
 
 impl Settings {
@@ -37,23 +68,23 @@ impl Settings {
 pub struct RabbitMq {
     uri: String,
     queue: String,
+    topic_exchange: Option<TopicExchange>,
     channel: Option<(Connection, Channel)>,
 }
 
 impl RabbitMq {
     pub fn open(config: Settings) -> anyhow::Result<Self> {
-        ensure!(
-            (1..=128).contains(&config.queue.len())
-                && config
-                    .queue
-                    .bytes()
-                    .next()
-                    .is_some_and(|byte| byte.is_ascii_alphanumeric())
-                && config.queue.bytes().all(|byte| byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || matches!(byte, b'-' | b'_' | b'.')),
-            "invalid RabbitMQ queue name"
-        );
+        ensure!(valid_name(&config.queue), "invalid RabbitMQ queue name");
+        if let Some(exchange) = &config.topic_exchange {
+            ensure!(
+                valid_name(&exchange.name) && !exchange.name.starts_with("amq."),
+                "invalid or reserved RabbitMQ topic exchange name"
+            );
+            ensure!(
+                valid_topic(&exchange.binding_key, true),
+                "invalid RabbitMQ topic binding key"
+            );
+        }
         let file = File::open(&config.uri_file).context("open RabbitMQ URI file")?;
         let metadata = file.metadata()?;
         ensure!(
@@ -87,6 +118,7 @@ impl RabbitMq {
         Ok(Self {
             uri,
             queue: config.queue,
+            topic_exchange: config.topic_exchange,
             channel: None,
         })
     }
@@ -108,6 +140,28 @@ impl RabbitMq {
                 arguments,
             )
             .await?;
+        if let Some(exchange) = &self.topic_exchange {
+            channel
+                .exchange_declare(
+                    exchange.name.as_str().into(),
+                    ExchangeKind::Topic,
+                    ExchangeDeclareOptions {
+                        durable: true,
+                        ..Default::default()
+                    },
+                    FieldTable::default(),
+                )
+                .await?;
+            channel
+                .queue_bind(
+                    self.queue.as_str().into(),
+                    exchange.name.as_str().into(),
+                    exchange.binding_key.as_str().into(),
+                    QueueBindOptions::default(),
+                    FieldTable::default(),
+                )
+                .await?;
+        }
         channel
             .confirm_select(ConfirmSelectOptions::default())
             .await?;
@@ -136,10 +190,14 @@ impl RabbitMq {
             self.channel = Some(self.connect().await?);
         }
         let (_, channel) = self.channel.as_ref().context("missing RabbitMQ channel")?;
+        let (exchange, routing_key) = match &self.topic_exchange {
+            Some(exchange) => (exchange.name.as_str(), message.topic.as_str()),
+            None => ("", self.queue.as_str()),
+        };
         let confirmation = channel
             .basic_publish(
-                "".into(),
-                self.queue.as_str().into(),
+                exchange.into(),
+                routing_key.into(),
                 BasicPublishOptions {
                     mandatory: true,
                     ..Default::default()
@@ -170,6 +228,12 @@ impl Queue for RabbitMq {
                     && message.payload.len() <= 256 * 1024,
                 "invalid outbound queue message"
             );
+            if self.topic_exchange.is_some() {
+                ensure!(
+                    valid_topic(&message.topic, false),
+                    "invalid RabbitMQ topic routing key"
+                );
+            }
             let result = timeout(CALL_TIMEOUT, self.send(message)).await;
             if matches!(result, Ok(Ok(()))) {
                 return Ok(());
@@ -179,5 +243,96 @@ impl Queue for RabbitMq {
             self.disconnect().await;
             anyhow::bail!("RabbitMQ publish unconfirmed")
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lapin::options::BasicGetOptions;
+
+    #[test]
+    fn topic_patterns_use_wildcards_as_whole_words_only() {
+        for key in ["*", "#", "spitzli.events.*", "spitzli.#.Ready"] {
+            assert!(valid_topic(key, true), "{key}");
+            assert!(!valid_topic(key, false), "{key}");
+        }
+        assert!(valid_topic(
+            "spitzli.plugin.events.v1.AppProvisioned",
+            false
+        ));
+        for key in [
+            "",
+            ".prefix",
+            "prefix.",
+            "prefix..x",
+            "prefix#",
+            "prefix.a*",
+            "prefix.é",
+        ] {
+            assert!(!valid_topic(key, true), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable RabbitMQ broker and SPITZLI_RABBITMQ_TEST_URI_FILE"]
+    async fn routes_matching_messages_and_requires_a_routable_confirmation() -> anyhow::Result<()> {
+        let uri_file = PathBuf::from(std::env::var("SPITZLI_RABBITMQ_TEST_URI_FILE")?);
+        let uri = std::fs::read_to_string(&uri_file)?;
+        let connection = Connection::connect(uri.trim(), ConnectionProperties::default()).await?;
+        let channel = connection.create_channel().await?;
+        let nonce = std::process::id();
+        let topic_queue = format!("spitzli-topic-test-{nonce}");
+        let mut routed = RabbitMq::open(Settings {
+            uri_file: uri_file.clone(),
+            queue: topic_queue.clone(),
+            topic_exchange: Some(TopicExchange {
+                name: format!("spitzli-exchange-test-{nonce}"),
+                binding_key: "spitzli.plugin.events.v1.*".into(),
+            }),
+        })?;
+        let mut message = QueueMessage {
+            message_id: "routed".into(),
+            topic: "spitzli.plugin.events.v1.AppProvisioned".into(),
+            payload: b"event".to_vec(),
+        };
+        routed.publish(&message).await?;
+        let get = BasicGetOptions { no_ack: true };
+        let delivered = channel
+            .basic_get(topic_queue.as_str().into(), get)
+            .await?
+            .context("matching topic did not arrive")?;
+        assert_eq!(QueueMessage::decode(delivered.data.as_slice())?, message);
+        assert_eq!(delivered.routing_key.as_str(), message.topic);
+        message.topic = "different.namespace".into();
+        assert!(routed.publish(&message).await.is_err());
+        assert!(
+            channel
+                .basic_get(topic_queue.as_str().into(), get)
+                .await?
+                .is_none()
+        );
+        message.topic = "spitzli.plugin.events.v1.AppProvisioned".into();
+        routed.publish(&message).await?;
+        assert!(
+            channel
+                .basic_get(topic_queue.as_str().into(), get)
+                .await?
+                .is_some()
+        );
+
+        let direct_queue = format!("spitzli-direct-test-{nonce}");
+        let mut direct = RabbitMq::open(Settings {
+            uri_file,
+            queue: direct_queue.clone(),
+            topic_exchange: None,
+        })?;
+        direct.publish(&message).await?;
+        let delivered = channel
+            .basic_get(direct_queue.as_str().into(), get)
+            .await?
+            .context("default quorum queue did not receive message")?;
+        assert_eq!(delivered.routing_key.as_str(), direct_queue);
+        Ok(())
     }
 }
